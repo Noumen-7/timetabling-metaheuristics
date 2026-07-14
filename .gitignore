@@ -1,0 +1,9 @@
+node_modules
+dist
+.DS_Store
+*.local
+.env
+__pycache__
+*.pyc
+tsconfig.tsbuildinfo
+.cursor/
