@@ -314,12 +314,36 @@ const SPEED_OPTIONS = [
   { mul: 2 as const, label: '2×' },
 ];
 
+/** Curseur vitesse UI : plus haut = plus rapide (délai ms inversé). */
+const SPEED_LEVEL_MIN = 1;
+const SPEED_LEVEL_MAX = 20;
+/** Délais (ms) : deux fois plus rapides qu’avant (ex. 20–800 → 10–400). */
+const SPEED_DELAY_MIN_MS = 10;
+const SPEED_DELAY_MAX_MS = 400;
+/** Plancher absolu après multiplicateur 0.5× / 2× du lecteur. */
+const SPEED_DELAY_FLOOR_MS = 1;
+
+function speedLevelToDelayMs(level: number): number {
+  const clamped = Math.min(SPEED_LEVEL_MAX, Math.max(SPEED_LEVEL_MIN, level));
+  const t = (clamped - SPEED_LEVEL_MIN) / (SPEED_LEVEL_MAX - SPEED_LEVEL_MIN);
+  return Math.round(SPEED_DELAY_MAX_MS - t * (SPEED_DELAY_MAX_MS - SPEED_DELAY_MIN_MS));
+}
+
+function delayMsToSpeedLevel(ms: number): number {
+  const clamped = Math.min(SPEED_DELAY_MAX_MS, Math.max(SPEED_DELAY_MIN_MS, ms));
+  const t = (SPEED_DELAY_MAX_MS - clamped) / (SPEED_DELAY_MAX_MS - SPEED_DELAY_MIN_MS);
+  return Math.round(SPEED_LEVEL_MIN + t * (SPEED_LEVEL_MAX - SPEED_LEVEL_MIN));
+}
+
 type StoredParams = {
   nbClasses?: number;
   nbTeachers?: number;
   nbRooms?: number;
   maxIter?: number;
+  /** Ancien stockage : délai en ms (plus haut = plus lent). Migré vers speedLevel. */
   speedMs?: number;
+  /** 1–20 : plus haut = plus rapide */
+  speedLevel?: number;
   stepByStep?: boolean;
   speedMul?: 0.5 | 1 | 2;
   seed?: number;
@@ -339,16 +363,18 @@ const INSTANCE_PRESETS = {
     nbClasses: 15,
     nbTeachers: 20,
     nbRooms: 8,
-    maxIter: 120,
+    maxIter: 300,
   },
   critical: {
     label: 'Critique',
     nbClasses: 18,
     nbTeachers: 12,
     nbRooms: 6,
-    maxIter: 150,
+    maxIter: 1000,
   },
 } as const;
+
+const MAX_ITER_CAP = 1000;
 
 function loadStoredParams(): StoredParams {
   try {
@@ -380,8 +406,16 @@ export default function App() {
   const [nbClasses, setNbClasses] = useState(stored.nbClasses ?? 15);
   const [nbTeachers, setNbTeachers] = useState(stored.nbTeachers ?? 20);
   const [nbRooms, setNbRooms] = useState(stored.nbRooms ?? 8);
-  const [maxIter, setMaxIter] = useState(stored.maxIter ?? 120);
-  const [speedMs, setSpeedMs] = useState(stored.speedMs ?? 200);
+  const [maxIter, setMaxIter] = useState(() =>
+    Math.min(MAX_ITER_CAP, Math.max(10, stored.maxIter ?? 120))
+  );
+  const [speedLevel, setSpeedLevel] = useState(() => {
+    if (typeof stored.speedLevel === 'number') {
+      return Math.min(SPEED_LEVEL_MAX, Math.max(SPEED_LEVEL_MIN, Math.round(stored.speedLevel)));
+    }
+    if (typeof stored.speedMs === 'number') return delayMsToSpeedLevel(stored.speedMs);
+    return 12;
+  });
   const [seed, setSeed] = useState(stored.seed ?? 42);
 
   const [viewMode, setViewMode] = useState<ViewMode>('class');
@@ -409,7 +443,10 @@ export default function App() {
   const runnersRef = useRef<{ ts: AlgoRunner; ga: AlgoRunner; aco: AlgoRunner } | null>(null);
   const timerRef = useRef<number | null>(null);
   const playingRef = useRef(false);
-  const speedRef = useRef(speedMs);
+  const speedLevelRef = useRef(speedLevel);
+  const speedMulRef = useRef(speedMul);
+  /** Accumulateur 0.5× / 1× / 2× : fraction de pas à exécuter. */
+  const paceRef = useRef(0);
   const cursorRef = useRef(0);
   const tracksLenRef = useRef(0);
   const finishedRef = useRef(false);
@@ -419,8 +456,9 @@ export default function App() {
   }, [playing]);
 
   useEffect(() => {
-    speedRef.current = Math.max(20, Math.round(speedMs / speedMul));
-  }, [speedMs, speedMul]);
+    speedLevelRef.current = speedLevel;
+    speedMulRef.current = speedMul;
+  }, [speedLevel, speedMul]);
 
   useEffect(() => {
     try {
@@ -431,7 +469,8 @@ export default function App() {
           nbTeachers,
           nbRooms,
           maxIter,
-          speedMs,
+          speedLevel,
+          speedMs: speedLevelToDelayMs(speedLevel),
           stepByStep,
           speedMul,
           seed,
@@ -441,7 +480,7 @@ export default function App() {
     } catch {
       /* ignore */
     }
-  }, [nbClasses, nbTeachers, nbRooms, maxIter, speedMs, stepByStep, speedMul, seed, algoParams]);
+  }, [nbClasses, nbTeachers, nbRooms, maxIter, speedLevel, stepByStep, speedMul, seed, algoParams]);
   useEffect(() => {
     cursorRef.current = cursor;
   }, [cursor]);
@@ -497,7 +536,6 @@ export default function App() {
     () => analyzeProblemDesign(nbClasses, nbTeachers, nbRooms),
     [nbClasses, nbTeachers, nbRooms]
   );
-  const capacityOk = design.canLaunch;
   const entityMax =
     viewMode === 'class' ? nbClasses - 1 : viewMode === 'teacher' ? nbTeachers - 1 : nbRooms - 1;
 
@@ -513,6 +551,27 @@ export default function App() {
   }, []);
 
   useEffect(() => () => stopTimer(), [stopTimer]);
+
+  /** Délai UI entre ticks (curseur Vitesse). Le 0.5×/2× agit via paceRef. */
+  function playbackDelayMs(): number {
+    return Math.max(SPEED_DELAY_FLOOR_MS, speedLevelToDelayMs(speedLevelRef.current));
+  }
+
+  function levelBatchSize(): number {
+    const level = speedLevelRef.current;
+    if (level >= 18) return 4;
+    if (level >= 14) return 2;
+    return 1;
+  }
+
+  /** Appliquer tout de suite un changement 0.5× / 1× / 2× (ou curseur vitesse). */
+  useEffect(() => {
+    if (!playingRef.current) return;
+    stopTimer();
+    timerRef.current = window.setTimeout(() => tick(), SPEED_DELAY_FLOOR_MS);
+    // tick est volontairement lu « live » depuis le rendu courant
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [speedLevel, speedMul, stopTimer]);
 
   const maxComputed = tracks.TS.snaps.length;
   const atEndOfHistory = cursor >= maxComputed - 1 && maxComputed > 0;
@@ -611,12 +670,24 @@ export default function App() {
 
   function tick() {
     if (!playingRef.current) {
-      timerRef.current = window.setTimeout(tick, 80);
+      timerRef.current = null;
       return;
     }
-    goNext();
-    if (!finishedRef.current || cursorRef.current < tracksLenRef.current - 1) {
-      timerRef.current = window.setTimeout(tick, speedRef.current);
+    // ×0.5 → 1 pas / 2 ticks ; ×2 → 2 pas / tick (visible même si le calcul est lent)
+    paceRef.current += levelBatchSize() * speedMulRef.current;
+    while (paceRef.current >= 1 - 1e-9) {
+      paceRef.current -= 1;
+      if (!playingRef.current) break;
+      goNext();
+      if (finishedRef.current && cursorRef.current >= tracksLenRef.current - 1) break;
+    }
+    if (
+      playingRef.current &&
+      (!finishedRef.current || cursorRef.current < tracksLenRef.current - 1)
+    ) {
+      timerRef.current = window.setTimeout(tick, playbackDelayMs());
+    } else {
+      timerRef.current = null;
     }
   }
 
@@ -646,7 +717,7 @@ export default function App() {
     setNbClasses(p.nbClasses);
     setNbTeachers(p.nbTeachers);
     setNbRooms(p.nbRooms);
-    setMaxIter(p.maxIter);
+    setMaxIter(Math.min(MAX_ITER_CAP, p.maxIter));
   }
 
   function paramsSeedOffset(p: AlgoParams): number {
@@ -658,7 +729,6 @@ export default function App() {
   }
 
   function start(mode: 'play' | 'step', paramsOverride?: AlgoParams) {
-    if (!capacityOk) return;
     stopTimer();
 
     const p = clampAlgoParams(paramsOverride ?? algoParamsRef.current);
@@ -682,9 +752,14 @@ export default function App() {
         `Départ · pop ${p.ga.popSize} · élites ${p.ga.eliteCount} · mut ${Math.round(p.ga.mutation * 100)}%`
       ),
     };
+    const acoRunner = runnersRef.current.aco as AntRunner;
     const initAco = {
-      ...runnersRef.current.aco.snapshot(
-        `Départ · ${p.aco.ants} fourmis · ρ ${Math.round(p.aco.evaporation * 100)}% · α${p.aco.alpha} β${p.aco.beta}`
+      ...acoRunner.snapshot(
+        `Départ · ${p.aco.ants} fourmis · ρ ${Math.round(p.aco.evaporation * 100)}% · α${p.aco.alpha} β${p.aco.beta}`,
+        {
+          narrative: 'τ uniforme au départ — avance pour voir la fourmi #1 construire les 8 premiers cours.',
+          aco: acoRunner.peekAcoViz(),
+        }
       ),
     };
 
@@ -702,10 +777,11 @@ export default function App() {
     setReady(true);
     setEntityId(0);
 
+    paceRef.current = 0;
     if (mode === 'play') {
       setPlaying(true);
       playingRef.current = true;
-      timerRef.current = window.setTimeout(tick, speedRef.current);
+      timerRef.current = window.setTimeout(tick, playbackDelayMs());
     } else {
       setPlaying(false);
       playingRef.current = false;
@@ -715,6 +791,7 @@ export default function App() {
   function reset() {
     stopTimer();
     runnersRef.current = null;
+    paceRef.current = 0;
     setPlaying(false);
     playingRef.current = false;
     finishedRef.current = false;
@@ -738,7 +815,7 @@ export default function App() {
       playingRef.current = next;
       if (next) {
         stopTimer();
-        timerRef.current = window.setTimeout(tick, speedRef.current);
+        timerRef.current = window.setTimeout(tick, playbackDelayMs());
       } else {
         stopTimer();
       }
@@ -1030,15 +1107,29 @@ export default function App() {
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 sm:gap-3 shrink-0 content-start">
-                <WelcomeControl label="Classes" value={nbClasses} min={1} max={20} onChange={setNbClasses} />
-                <WelcomeControl label="Profs" value={nbTeachers} min={1} max={30} onChange={setNbTeachers} />
-                <WelcomeControl label="Salles" value={nbRooms} min={1} max={15} onChange={setNbRooms} />
-                <WelcomeControl label="Itérations" value={maxIter} min={10} max={300} step={10} onChange={setMaxIter} />
-                <WelcomeControl label="Vitesse (ms)" value={speedMs} min={40} max={800} step={20} onChange={setSpeedMs} />
+                <WelcomeControl label="Classes" value={nbClasses} min={1} max={30} onChange={setNbClasses} />
+                <WelcomeControl label="Profs" value={nbTeachers} min={1} max={50} onChange={setNbTeachers} />
+                <WelcomeControl label="Salles" value={nbRooms} min={1} max={40} onChange={setNbRooms} />
+                <WelcomeControl
+                  label="Itérations"
+                  value={maxIter}
+                  min={10}
+                  max={MAX_ITER_CAP}
+                  step={10}
+                  onChange={setMaxIter}
+                />
+                <WelcomeControl
+                  label="Vitesse"
+                  value={speedLevel}
+                  min={SPEED_LEVEL_MIN}
+                  max={SPEED_LEVEL_MAX}
+                  step={1}
+                  onChange={setSpeedLevel}
+                />
                 <WelcomeControl label="Seed" value={seed} min={1} max={99999} step={1} onChange={setSeed} />
                 <div
                   className={`rounded-xl border px-3 py-2 flex flex-col justify-center ${
-                    !capacityOk
+                    errors.length
                       ? 'border-red-200 bg-red-50'
                       : warns.length
                         ? 'border-amber-200 bg-amber-50'
@@ -1048,7 +1139,7 @@ export default function App() {
                   <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Charge salles</div>
                   <div
                     className={`text-sm font-bold tabular-nums ${
-                      !capacityOk ? 'text-red-700' : warns.length ? 'text-amber-800' : 'text-emerald-700'
+                      errors.length ? 'text-red-700' : warns.length ? 'text-amber-800' : 'text-emerald-700'
                     }`}
                   >
                     {totalLessons}/{capacity} · {(design.roomFill * 100).toFixed(0)}%
@@ -1126,7 +1217,8 @@ export default function App() {
                     <span className="font-semibold text-slate-800">Diagnostic :</span>{' '}
                     {errors.length ? (
                       <span className="text-red-700 font-semibold">
-                        {errors.length} blocage{errors.length > 1 ? 's' : ''}
+                        {errors.length} alerte{errors.length > 1 ? 's' : ''} sévère
+                        {errors.length > 1 ? 's' : ''} (lancement possible, mauvais résultats attendus)
                       </span>
                     ) : warns.length ? (
                       <span className="text-amber-700 font-semibold">
@@ -1153,11 +1245,10 @@ export default function App() {
               </div>
               <button
                 type="button"
-                disabled={!capacityOk}
                 onClick={() => start(stepByStep ? 'step' : 'play')}
-                className="w-full rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-sm py-3 transition shadow-sm"
+                className="w-full rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-semibold text-sm py-3 transition shadow-sm"
               >
-                {capacityOk ? 'Lancer la simulation' : 'Corrigez les erreurs pour lancer'}
+                Lancer la simulation
               </button>
             </aside>
           </div>
@@ -1300,9 +1391,11 @@ export default function App() {
                       style={{ background: META[k].color }}
                       aria-hidden
                     />
-                    <div className="flex items-center justify-between gap-1 mb-1 pl-1">
-                      <span className={`text-[10px] sm:text-xs font-bold px-1.5 py-0.5 rounded ${META[k].chip}`}>
-                        {META[k].short}
+                    <div className="flex items-start justify-between gap-1.5 mb-1 pl-1">
+                      <span
+                        className={`text-[10px] sm:text-[11px] font-bold leading-tight px-1.5 py-0.5 rounded ${META[k].chip}`}
+                      >
+                        {META[k].name}
                       </span>
                       {rankBadge(ranks[k])}
                     </div>
@@ -1338,7 +1431,7 @@ export default function App() {
                   {(['TS', 'GA', 'ACO'] as AlgoKey[]).map((k) => (
                     <span key={k} className="inline-flex items-center gap-1.5 text-slate-600">
                       <span className="w-2.5 h-0.5 rounded-full" style={{ background: META[k].color }} />
-                      <span style={{ color: META[k].color }}>{META[k].short}</span>
+                      <span style={{ color: META[k].color }}>{META[k].name}</span>
                     </span>
                   ))}
                   <span className="text-slate-400 font-normal">· 0 → {chartXMax}</span>
@@ -1378,9 +1471,9 @@ export default function App() {
                       labelFormatter={(l) => `Itération ${l}`}
                       contentStyle={{ fontSize: 12 }}
                     />
-                    <Line type="monotone" dataKey="TS" name="TS" stroke={META.TS.color} dot={chartData.length < 4 ? { r: 3 } : false} strokeWidth={2} isAnimationActive={false} connectNulls={false} />
-                    <Line type="monotone" dataKey="GA" name="GA" stroke={META.GA.color} dot={chartData.length < 4 ? { r: 3 } : false} strokeWidth={2} isAnimationActive={false} connectNulls={false} />
-                    <Line type="monotone" dataKey="ACO" name="ACO" stroke={META.ACO.color} dot={chartData.length < 4 ? { r: 3 } : false} strokeWidth={2} isAnimationActive={false} connectNulls={false} />
+                    <Line type="monotone" dataKey="TS" name={META.TS.name} stroke={META.TS.color} dot={chartData.length < 4 ? { r: 3 } : false} strokeWidth={2} isAnimationActive={false} connectNulls={false} />
+                    <Line type="monotone" dataKey="GA" name={META.GA.name} stroke={META.GA.color} dot={chartData.length < 4 ? { r: 3 } : false} strokeWidth={2} isAnimationActive={false} connectNulls={false} />
+                    <Line type="monotone" dataKey="ACO" name={META.ACO.name} stroke={META.ACO.color} dot={chartData.length < 4 ? { r: 3 } : false} strokeWidth={2} isAnimationActive={false} connectNulls={false} />
                   </LineChart>
                 </ResponsiveContainer>
                 {showStartHint && (
@@ -1495,7 +1588,12 @@ export default function App() {
                 </div>
 
                 <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(200px,0.38fr)_1fr] gap-2.5">
-                  <MechanismPanel algo={k} viz={snap?.viz} color={META[k].color} />
+                  <MechanismPanel
+                    algo={k}
+                    viz={snap?.viz}
+                    color={META[k].color}
+                    acoDefaultClassId={k === 'ACO' && viewMode === 'class' ? entityId : undefined}
+                  />
 
                   <section
                     className={`min-h-0 rounded-xl border-2 ${META[k].softBorder} bg-white p-2 sm:p-3 flex flex-col overflow-hidden`}
@@ -1767,7 +1865,7 @@ function DesignAlert({ issue }: { issue: DesignIssue }) {
       : issue.level === 'warn'
         ? 'bg-amber-100 text-amber-900'
         : 'bg-sky-100 text-sky-800';
-  const levelLabel = issue.level === 'error' ? 'Blocage' : issue.level === 'warn' ? 'Attention' : 'Info';
+  const levelLabel = issue.level === 'error' ? 'Critique' : issue.level === 'warn' ? 'Attention' : 'Info';
   const catLabel =
     issue.category === 'classes'
       ? 'Classes'
@@ -1819,7 +1917,9 @@ function WelcomeControl({
           onChange={(e) => onChange(Number(e.target.value))}
           className="flex-1 accent-teal-700"
         />
-        <span className="w-8 text-right text-sm font-bold tabular-nums text-slate-900">{value}</span>
+        <span className="min-w-[2.75rem] text-right text-sm font-bold tabular-nums text-slate-900">
+          {value}
+        </span>
       </div>
     </label>
   );

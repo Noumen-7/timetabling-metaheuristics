@@ -3,6 +3,7 @@ import {
   type Lesson,
   type Rng,
   type Snapshot,
+  type AcoAntStep,
   type TabuCandidateViz,
   type VizMove,
   TOTAL_SLOTS,
@@ -94,6 +95,8 @@ function normalizeHeat(values: number[]): number[] {
   const max = Math.max(...values, 1e-9);
   return values.map((v) => v / max);
 }
+
+const ACO_TRAIL_STEPS = 8;
 
 /** Recherche Tabou : meilleur voisin non-tabou (+ aspiration) */
 export class TabuRunner implements AlgoRunner {
@@ -434,30 +437,54 @@ export class AntRunner implements AlgoRunner {
     return weights.length - 1;
   }
 
-  private buildSolution(): Lesson[] {
+  private buildSolution(recordTrail = false): { sol: Lesson[]; steps: AcoAntStep[] } {
     const slotLoad = new Array(TOTAL_SLOTS).fill(0);
     const roomLoad = Array.from({ length: TOTAL_SLOTS }, () => new Array(this.nbRooms).fill(0));
     const classAt = Array.from({ length: TOTAL_SLOTS }, () => new Set<number>());
     const teacherAt = Array.from({ length: TOTAL_SLOTS }, () => new Set<number>());
 
     const sol: Lesson[] = [];
+    const steps: AcoAntStep[] = [];
 
     for (let i = 0; i < this.courses.length; i++) {
       const course = this.courses[i];
-      const slotWeights = this.pherSlot[i].map((tau, s) => {
+      const rawSlotTau = this.pherSlot[i];
+      const slotEtas = new Array(TOTAL_SLOTS);
+      const slotWeights = new Array(TOTAL_SLOTS);
+
+      for (let s = 0; s < TOTAL_SLOTS; s++) {
         let conflicts = 0;
         if (classAt[s].has(course.classId)) conflicts += 1;
         if (teacherAt[s].has(course.teacherId)) conflicts += 1;
         const eta = 1 / (1 + slotLoad[s] + conflicts * 3);
-        return Math.pow(tau, this.alpha) * Math.pow(eta, this.beta);
-      });
+        slotEtas[s] = eta;
+        slotWeights[s] = Math.pow(rawSlotTau[s], this.alpha) * Math.pow(eta, this.beta);
+      }
       const slot = this.pick(slotWeights);
 
-      const roomWeights = this.pherRoom[i].map((tau, r) => {
+      const rawRoomTau = this.pherRoom[i];
+      const roomEtas = new Array(this.nbRooms);
+      const roomWeights = new Array(this.nbRooms);
+      for (let r = 0; r < this.nbRooms; r++) {
         const eta = 1 / (1 + roomLoad[slot][r]);
-        return Math.pow(tau, this.alpha) * Math.pow(eta, this.beta);
-      });
+        roomEtas[r] = eta;
+        roomWeights[r] = Math.pow(rawRoomTau[r], this.alpha) * Math.pow(eta, this.beta);
+      }
       const room = this.pick(roomWeights);
+
+      if (recordTrail && steps.length < ACO_TRAIL_STEPS) {
+        steps.push({
+          courseIdx: i,
+          slotTau: normalizeHeat(rawSlotTau.slice()),
+          slotEta: normalizeHeat(slotEtas),
+          slotWeight: normalizeHeat(slotWeights),
+          chosenSlot: slot,
+          roomTau: normalizeHeat(rawRoomTau.slice()),
+          roomEta: normalizeHeat(roomEtas),
+          roomWeight: normalizeHeat(roomWeights),
+          chosenRoom: room,
+        });
+      }
 
       sol.push({ ...course, slot, room });
       slotLoad[slot] += 1;
@@ -466,20 +493,36 @@ export class AntRunner implements AlgoRunner {
       teacherAt[slot].add(course.teacherId);
     }
 
-    return sol;
+    return { sol, steps };
   }
 
-  private heatMaps() {
-    const slotSum = new Array(TOTAL_SLOTS).fill(0);
-    const roomSum = new Array(this.nbRooms).fill(0);
-    for (let i = 0; i < this.courses.length; i++) {
-      for (let s = 0; s < TOTAL_SLOTS; s++) slotSum[s] += this.pherSlot[i][s];
-      for (let r = 0; r < this.nbRooms; r++) roomSum[r] += this.pherRoom[i][r];
-    }
+  private buildAcoViz(antTrail: AcoAntStep[], iterBest: number, depositIter: number): AlgoViz['aco'] {
+    const bestById = new Map(this.best.map((l) => [l.id, l]));
+    const courseSlotTau = this.courses.map((_, i) => normalizeHeat([...this.pherSlot[i]]));
+    const courseRoomTau = this.courses.map((_, i) => normalizeHeat([...this.pherRoom[i]]));
+
     return {
-      slotHeat: normalizeHeat(slotSum),
-      roomHeat: normalizeHeat(roomSum),
+      iterBest,
+      bestScore: this.bestScore,
+      depositIter,
+      evaporationPct: Math.round(this.evaporation * 100),
+      courses: this.courses.map((c) => ({
+        id: c.id,
+        classId: c.classId,
+        teacherId: c.teacherId,
+      })),
+      focusCourseIdx: antTrail[0]?.courseIdx ?? 0,
+      courseSlotTau,
+      courseRoomTau,
+      bestSlot: this.courses.map((c) => bestById.get(c.id)?.slot ?? 0),
+      bestRoom: this.courses.map((c) => bestById.get(c.id)?.room ?? 0),
+      antTrail: antTrail.slice(0, ACO_TRAIL_STEPS),
     };
+  }
+
+  /** Viz initiale (avant la 1re itération) */
+  peekAcoViz(): AlgoViz['aco'] {
+    return this.buildAcoViz([], this.bestScore, 0);
   }
 
   step(): Snapshot {
@@ -492,12 +535,14 @@ export class AntRunner implements AlgoRunner {
     const built: Lesson[][] = [];
     const scores: number[] = [];
     let iterBestIdx = 0;
+    let demoTrail: AcoAntStep[] = [];
 
     for (let a = 0; a < this.ants; a++) {
-      const sol = this.buildSolution();
+      const { sol, steps } = this.buildSolution(a === 0);
       const score = evaluate(sol, this.nbClasses).score;
       built.push(sol);
       scores.push(score);
+      if (a === 0) demoTrail = steps;
       if (score < scores[iterBestIdx]) iterBestIdx = a;
       if (score < this.bestScore) {
         this.bestScore = score;
@@ -521,20 +566,15 @@ export class AntRunner implements AlgoRunner {
     reinforce(built[iterBestIdx], depositIter);
     reinforce(this.best, depositBest);
 
-    const heat = this.heatMaps();
+    const acoViz = this.buildAcoViz(demoTrail, scores[iterBestIdx], depositIter);
     const viz: AlgoViz = {
-      narrative: `ACO · ${this.ants} fourmis construisent (τ·η) → dépôt sur meilleure it (${scores[iterBestIdx]}) + best global (${this.bestScore}).`,
-      aco: {
-        iterBest: scores[iterBestIdx],
-        bestScore: this.bestScore,
-        slotHeat: heat.slotHeat,
-        roomHeat: heat.roomHeat,
-      },
+      narrative: `Fourmi #1 a placé ${demoTrail.length} cours · dépôt +${depositIter.toFixed(1)} τ · évap. ${acoViz.evaporationPct}% · score it. ${scores[iterBestIdx]}.`,
+      aco: acoViz,
     };
 
     if (this.iteration >= this.maxIter) this.done = true;
     return this.snapshot(
-      `${this.ants} fourmis · τ·η · meilleur=${this.bestScore} · it=${scores[iterBestIdx]}`,
+      `${this.ants} fourmis · dépôt τ · global=${this.bestScore} · it=${scores[iterBestIdx]}`,
       viz
     );
   }

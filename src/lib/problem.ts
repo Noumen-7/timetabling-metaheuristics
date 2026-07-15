@@ -70,11 +70,34 @@ export type AlgoViz = {
   aco?: {
     iterBest: number;
     bestScore: number;
-    /** Intensité moyenne τ par créneau, normalisée 0..1 */
-    slotHeat: number[];
-    /** Intensité moyenne τ par salle, normalisée 0..1 */
-    roomHeat: number[];
+    depositIter: number;
+    evaporationPct: number;
+    /** Métadonnées cours (ordre = index dans les tableaux ci-dessous) */
+    courses: { id: number; classId: number; teacherId: number }[];
+    /** Cours suggéré au chargement (suit la fourmi démo) */
+    focusCourseIdx: number;
+    /** τ normalisé 0..1 par cours × créneau / salle (après dépôt) */
+    courseSlotTau: number[][];
+    courseRoomTau: number[][];
+    /** Placement dans la meilleure solution globale */
+    bestSlot: number[];
+    bestRoom: number[];
+    /** Premiers pas de construction de la fourmi #1 (démo) */
+    antTrail: AcoAntStep[];
   };
+};
+
+/** Un pas de construction ACO pour un cours donné */
+export type AcoAntStep = {
+  courseIdx: number;
+  slotTau: number[];
+  slotEta: number[];
+  slotWeight: number[];
+  chosenSlot: number;
+  roomTau: number[];
+  roomEta: number[];
+  roomWeight: number[];
+  chosenRoom: number;
 };
 
 export type Rng = () => number;

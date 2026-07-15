@@ -26,7 +26,10 @@ Un voisin = un cours change de créneau **ou** de salle.
 
 Compteurs testés → ok → tabou · barres candidats · ghost « avant » / case violette « déplacé ».
 
+Cartes comparaison : **noms complets** (Recherche Tabou, …).  
 **Classement :** à score égal, qui a atteint ce score le **premier**.
+
+Limites UI courantes : itérations **10–1000**, salles jusqu’à **40**. Le lancement n’est plus bloqué par les alertes de conception (résultats très mauvais possibles).
 
 ---
 

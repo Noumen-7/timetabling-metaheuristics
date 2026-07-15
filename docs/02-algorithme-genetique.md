@@ -25,6 +25,8 @@ Population → évaluation → tournoi → croisement 1 point → mutation → �
 
 Pipeline noter › élites › crois. › mut. · histogramme (★ = élites).
 
+Sur instances **Critique**, le GA stagne souvent bien après Tabou/ACO : population petite + croisement casse beaucoup de faisabilité.
+
 ---
 
 ## Phrase orale

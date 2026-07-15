@@ -1,7 +1,7 @@
 """
 Colonies de fourmis — ACO (version pédagogique).
 
-Dans l'app : AntRunner
+Dans l'app : AntRunner (+ panneau MechanismPanel « τ par cours »)
 
 Idée en 4 phrases
 -----------------
@@ -9,6 +9,15 @@ Idée en 4 phrases
 2. Le choix est guidé par τ (phéromone) et η (heuristique locale).
 3. Les phéromones s'évaporent (on oublie un peu le passé).
 4. On renforce les chemins des meilleures solutions (dépôt).
+
+Point clé (illustration)
+------------------------
+τ n'est PAS une heatmap « emploi du temps global ».
+C'est une mémoire *par cours* :
+  pher_creneau[i][s] = « le cours i aime le créneau s »
+  pher_salle[i][r]   = « le cours i aime la salle r »
+Sommer tous les cours pour colorer le calendrier mélange tout et devient illisible —
+d'où, dans l'app, le sélecteur d'un seul cours + la piste des 8 premiers placements.
 """
 
 from __future__ import annotations
@@ -50,7 +59,7 @@ class ColoniesFourmis:
         self.params = params or ParamsACO()
 
         n = len(cours)
-        # Matrices de phéromones (initialisées à 1)
+        # Matrices de phéromones PAR COURS (initialisées à 1) — pas un calendrier global
         self.pher_creneau = [[1.0] * TOTAL_CRENEAUX for _ in range(n)]
         self.pher_salle = [[1.0] * nb_salles for _ in range(n)]
 
